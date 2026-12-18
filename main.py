@@ -6,42 +6,47 @@ for _ch in (".", "S", "E"):
     TBL01[ord(_ch)] = 0x31
 TBL01 = bytes(TBL01)
 
-# TBL10: '1' -> 0（未访问开放格），'0' -> 1（墙/已访问）
-TBL10 = bytearray(b"\x01" * 256)
-TBL10[ord("1")] = 0
-TBL10 = bytes(TBL10)
+# T01: '.' 'S' 'E' -> 0（开放格），其余字节（含 '#' '\n'）-> 1（墙）
+T01 = bytearray(b"\x01" * 256)
+for _ch in (".", "S", "E"):
+    T01[ord(_ch)] = 0
+T01 = bytes(T01)
+
+# 位集 bfs 的切换阈值系数
+SLOW_K = 15000
+BUDGET_K = 2000
 
 
-def bfs_cells(g, cur, d, W, epi):
-    # 逐格层 BFS，1 为墙或已访问，0 为未访问开放格
+def cell_bfs(chunk, W, sp, ep):
+    # 逐格分层 BFS：1 为墙或已访问，0 为未访问开放格；每层结束检查 E 是否已访问
+    g = list(b"\x01" * W + chunk.translate(T01) + b"\x01" * W)
+    spi = sp + W
+    epi = ep + W
+    g[spi] = 1
+    cur = [spi]
+    d = 0
     while cur:
         nxt = []
         ap = nxt.append
         for n in cur:
             m = n - 1
             if not g[m]:
-                if m == epi:
-                    return d + 1
                 g[m] = 1
                 ap(m)
             m = n + 1
             if not g[m]:
-                if m == epi:
-                    return d + 1
                 g[m] = 1
                 ap(m)
             m = n - W
             if not g[m]:
-                if m == epi:
-                    return d + 1
                 g[m] = 1
                 ap(m)
             m = n + W
             if not g[m]:
-                if m == epi:
-                    return d + 1
                 g[m] = 1
                 ap(m)
+        if g[epi]:
+            return d + 1
         cur = nxt
         d += 1
     return -1
@@ -52,65 +57,117 @@ def solve(chunk):
         chunk += b"\n"
     W = chunk.find(b"\n") + 1
     L = len(chunk)
+    C = W - 1
+    R = L // W
     sp = chunk.find(b"S")
     ep = chunk.find(b"E")
-    # 让目标 E 的位下标在较小一端
+    sr, sc = divmod(sp, W)
+    er, ec = divmod(ep, W)
+    md = abs(sr - er) + abs(sc - ec)
+
+    # 廉价捷径
+    if md == 1:
+        return 1
+    # 端点封死
+    for p in (sp, ep):
+        c = p % W
+        if ((p >= W and chunk[p - W] != 35)
+                or (p + W < L and chunk[p + W] != 35)
+                or (c > 0 and chunk[p - 1] != 35)
+                or (c < C - 1 and chunk[p + 1] != 35)):
+            continue
+        return -1
+    # 无墙
+    if 35 not in chunk:
+        return md
+    # 同行/同列直线可达
+    if sr == er:
+        a, b = (sp, ep) if sp < ep else (ep, sp)
+        if 35 not in chunk[a + 1:b]:
+            return md
+        if R == 1:
+            return -1
+    elif sc == ec:
+        a, b = (sp, ep) if sp < ep else (ep, sp)
+        if 35 not in chunk[a + W:b:W]:
+            return md
+        if C == 1:
+            return -1
+    # 整行/整列全墙隔断
+    if sr != er:
+        lo, hi = (sr, er) if sr < er else (er, sr)
+        if b"#" * C in chunk[(lo + 1) * W:hi * W]:
+            return -1
+    if sc != ec:
+        lo, hi = (sc, ec) if sc < ec else (ec, sc)
+        wall = b"#" * R
+        base = (R >> 1) * W
+        row = chunk[base:base + C]
+        j = row.find(b"#")
+        while j >= 0:
+            if lo < j < hi and chunk[j:L:W] == wall:
+                return -1
+            j = row.find(b"#", j + 1)
+
+    # 位图解析与完美迷宫判定
     rev = ep < L - 1 - ep
     if rev:
         open_bits = int(chunk[::-1].translate(TBL01), 2)
         sbit = 1 << sp
         ebit = 1 << ep
+        blocks = open_bits & (open_bits << 1) & (open_bits << W) & (open_bits << (W + 1))
     else:
         open_bits = int(chunk.translate(TBL01), 2)
         sbit = 1 << (L - 1 - sp)
         ebit = 1 << (L - 1 - ep)
+        blocks = open_bits & (open_bits >> 1) & (open_bits >> W) & (open_bits >> (W + 1))
+    open_count = open_bits.bit_count()
+    nb = blocks.bit_count()
+    # 完美迷宫判定：排除贴边界（shift 越界）的假 2x2 块
+    if nb and nb * 20 < open_count:
+        ba = bytearray(b"0" * L)
+        ba[0:C] = b"1" * C
+        ba[L - W:L - W + C] = b"1" * C
+        ba[::W] = b"1" * R
+        ba[W - 2::W] = b"1" * R
+        border = int(ba if not rev else ba[::-1], 2)
+        if rev:
+            touch = border | (border << 1) | (border << W) | (border << (W + 1))
+        else:
+            touch = border | (border >> 1) | (border >> W) | (border >> (W + 1))
+        nb = (blocks & ~touch).bit_count()
+    if nb == 0 and open_count * 5 <= L * 3:
+        return cell_bfs(chunk, W, sp, ep)
 
+    # 位集 BFS 快路径
     avail = open_bits ^ sbit
     f = sbit
     d = 0
-    maxf = 0
-    open_count = open_bits.bit_count()
-    d_limit = (1200 * open_count) // L
-    switched = False
+    slow = False
     while f:
-        nb = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
-        if not nb:
+        nb_ = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if not nb_:
             return -1
         d += 1
-        if nb & ebit:
+        if nb_ & ebit:
             return d
-        avail ^= nb
-        f = nb
-        # 只在前 48 层统计最大宽度，第 48 层先更新再判断
-        if d <= 48:
+        avail ^= nb_
+        f = nb_
+        if d == 32:
             bc = f.bit_count()
-            if bc > maxf:
-                maxf = bc
-            if d == 48 and maxf <= 16:
-                switched = True
-                break
-        # 走廊型或位集已不划算时切换
-        if d >= 64 and d > d_limit:
-            switched = True
-            break
-    if not switched:
-        return -1
-
-    # 位集状态转逐格状态，接着当前层 d 继续
-    s = format(avail, "0%db" % L)
-    if rev:
-        s = s[::-1]
-    g = [1] * W + list(s.encode().translate(TBL10)) + [1] * W
-    fs = format(f, "0%db" % L)
-    if rev:
-        fs = fs[::-1]
-    cur = []
-    ap = cur.append
-    i = fs.find("1")
-    while i >= 0:
-        ap(i + W)
-        i = fs.find("1", i + 1)
-    return bfs_cells(g, cur, d, W, ep + W)
+            if bc <= 5:
+                return cell_bfs(chunk, W, sp, ep)
+            slow = SLOW_K * bc < L
+        elif d == 48:
+            bc = f.bit_count()
+            if bc <= 5 or (slow and SLOW_K * bc < L):
+                return cell_bfs(chunk, W, sp, ep)
+        elif d == 96:
+            if f.bit_count() <= 14:
+                return cell_bfs(chunk, W, sp, ep)
+        if d >= 64 and d > (BUDGET_K * open_count) // L:
+            return cell_bfs(chunk, W, sp, ep)
+    return -1
 
 
 def main():
